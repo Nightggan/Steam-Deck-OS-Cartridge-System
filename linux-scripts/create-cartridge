@@ -1,0 +1,167 @@
+#!/bin/bash
+
+set -e
+
+find_cartridge_roots() {
+    # 1) Dispositivos removibles detectados por lsblk.
+    lsblk -nrpo RM,TYPE,MOUNTPOINT | awk '
+        $1 == 1 && $2 == "part" && $3 != "" && $3 != "-" { print $3 }
+    '
+
+    # 2) Fallback: buscar steamapps en rutas de montaje comunes.
+    for base in /run/media /media /mnt; do
+        [ -d "$base" ] || continue
+        find "$base" -mindepth 1 -maxdepth 4 -type d -name steamapps -printf '%h\n' 2>/dev/null
+    done
+}
+
+read_acf_value() {
+    local key="$1"
+    local manifest="$2"
+    sed -n -E "s/^[[:space:]]+\"${key}\"[[:space:]]+\"([^\"]*)\".*/\1/p" "$manifest" | head -n 1
+}
+
+roots=()
+manifests=()
+
+while IFS= read -r root; do
+    [ -d "$root" ] || continue
+    if [ -d "$root/steamapps" ]; then
+        roots+=("$root")
+    fi
+done < <(find_cartridge_roots | awk 'NF' | sort -u)
+
+if [ "${#roots[@]}" -eq 0 ]; then
+    echo "  [ERROR] No se encontró un dispositivo removible montado con la carpeta steamapps."
+    exit 1
+fi
+
+if [ "${#roots[@]}" -gt 1 ]; then
+    echo "  [INFO] Se encontraron varios dispositivos con la estructura correcta:"
+    for index in "${!roots[@]}"; do
+        printf "    %d) %s\n" "$((index + 1))" "${roots[$index]}"
+    done
+    read -rp "  Selecciona un dispositivo: " choice
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#roots[@]}" ]; then
+        echo "  [ERROR] Selección de dispositivo inválida."
+        exit 1
+    fi
+    root="${roots[$((choice - 1))]}"
+else
+    root="${roots[0]}"
+fi
+
+steamapps_dir="$root/steamapps"
+while IFS= read -r -d '' manifest; do
+    manifests+=("$manifest")
+done < <(find "$steamapps_dir" -maxdepth 1 -type f -name 'appmanifest_*.acf' -print0)
+
+if [ "${#manifests[@]}" -eq 0 ]; then
+    echo "  [ERROR] No se encontraron archivos appmanifest dentro de $steamapps_dir."
+    exit 1
+fi
+
+if [ "${#manifests[@]}" -gt 1 ]; then
+    echo "  [INFO] Selecciona el juego para este cartucho:"
+    for index in "${!manifests[@]}"; do
+        game_name=$(read_acf_value "name" "${manifests[$index]}")
+        game_id=$(read_acf_value "appid" "${manifests[$index]}")
+        printf "    %d) %s (AppID: %s)\n" "$((index + 1))" "${game_name:-Nombre desconocido}" "${game_id:-desconocido}"
+    done
+    read -rp "  Selecciona un juego: " choice
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "${#manifests[@]}" ]; then
+        echo "  [ERROR] Selección de juego inválida."
+        exit 1
+    fi
+    selected_manifest="${manifests[$((choice - 1))]}"
+else
+    selected_manifest="${manifests[0]}"
+fi
+
+game_id=$(read_acf_value "appid" "$selected_manifest")
+if ! [[ "$game_id" =~ ^[0-9]+$ ]]; then
+    echo "  [ERROR] No se pudo leer un appid válido del manifiesto seleccionado."
+    exit 1
+fi
+
+output_script="$root/launch.sh"
+temporary_script=$(mktemp)
+
+cat > "$temporary_script" <<'EOF'
+#!/bin/bash
+
+# Put this script on your SSD at root level and name it "launch.sh" (without quotes).
+
+#### This script will automatically detects the game on this storage device and launch it via Steam. ####
+# Meant for single game cartridges.
+
+set -e
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="$ROOT/launch.log"
+GAME_ID="__GAME_ID__"
+
+# Si el cartucho está en solo lectura, registrar en /tmp para no romper la ejecución.
+if ! touch "$LOG_FILE" 2>/dev/null; then
+    LOG_FILE="/tmp/game-cartridge-launch.log"
+fi
+
+exec > >(tee "$LOG_FILE") 2>&1
+
+# ------------------------------------------
+# Find Game ID
+# ------------------------------------------
+
+if [ -n "$GAME_ID" ]; then
+    echo "  [INFO] ID del juego configurado: $GAME_ID"
+else
+    # Find steamapps directory first
+    STEAMAPPS_DIR=$(find "$ROOT" -type d -name "steamapps" -print -quit)
+
+    if [ -z "$STEAMAPPS_DIR" ]; then
+        echo "  [ERROR] No se encontró el directorio steamapps en el cartucho. Asegúrese de que la estructura del cartucho sea correcta."
+        exit 1
+    fi
+
+    echo "  [INFO] Directorio steamapps: $STEAMAPPS_DIR"
+
+    # Find appmanifest file
+    GAME=$(find "$STEAMAPPS_DIR" \
+        -maxdepth 1 \
+        -type f \
+        -name "appmanifest_*.acf")
+
+    GAME_COUNT=$(printf '%s\n' "$GAME" | grep -c "appmanifest_" || true)
+
+    if [ "$GAME_COUNT" -eq 0 ]; then
+        echo "  [ERROR] No se encontraron archivos appmanifest dentro de steamapps"
+        exit 1
+    fi
+
+    if [ "$GAME_COUNT" -gt 1 ]; then
+        echo "  [ERROR] Se encontraron más de un juego dentro de steamapps. Use otros scripts en su lugar."
+        exit 1
+    fi
+
+    # Extract Game ID from filename
+    GAME_ID=$(basename "$GAME" | sed -E 's/appmanifest_([0-9]+)\.acf/\1/')
+fi
+
+echo "  [INFO] ID del juego: $GAME_ID"
+
+# Launch the game
+echo "  [INFO] Iniciando el juego..."
+steam steam://launch/$GAME_ID/dialog
+
+# This might ask you to install the game if Steam doesn't detect the storage drive automatically.
+# If that happens, just cancel the installation and go to Settings -> Storage -> Add Drive.
+
+# For other Steam URL Protocol commands check the documentation:
+# https://developer.valvesoftware.com/wiki/Steam_browser_protocol
+EOF
+
+sed -i "s/__GAME_ID__/$game_id/" "$temporary_script"
+
+install -m 755 "$temporary_script" "$output_script"
+rm -f "$temporary_script"
+
+echo "  [OK] launch.sh creado en $root con el AppID $game_id."

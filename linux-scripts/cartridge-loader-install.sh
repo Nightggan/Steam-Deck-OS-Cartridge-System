@@ -2,6 +2,9 @@
 
 set -e
 
+# Ruta absoluta de la carpeta donde vive este script.
+ORIGEN="$(cd "$(dirname "$0")" && pwd)"
+
 if [ "$EUID" -ne 0 ]; then
     echo "  [ERROR] Por favor, ejecute este script como root o con sudo."
     exit 1
@@ -19,9 +22,10 @@ echo "1. Comprobando archivos de servicio..."
 # Check for important files
 
 for FILE in \
-    "linux/cartridge-launcher-helper.sh" \
-    "linux/game-cartridge@.service" \
-    "linux/99-game-cartridge.rules"
+    "$ORIGEN/cartridge-launcher-helper.sh" \
+    "$ORIGEN/game-cartridge-scan.sh" \
+    "$ORIGEN/game-cartridge-scan.service" \
+    "$ORIGEN/game-cartridge-scan.timer"
 do
     if [ ! -f "$FILE" ]; then
         echo "  [ERROR] Archivo faltante: $FILE"
@@ -29,6 +33,21 @@ do
     fi
 done
 echo "  [OK] Todos los archivos de servicio están presentes."
+
+# Check script to create new cartridge
+echo "                                                  "
+echo "1. Comprobando archivo para creación de cartuchos..."
+# Check for important files
+
+for FILE in \
+    "$ORIGEN/create-cartridge"
+do
+    if [ ! -f "$FILE" ]; then
+        echo "  [ERROR] Archivo faltante: $FILE"
+        exit 1
+    fi
+done
+echo "  [OK] Archivos para creación de cartucho está presente."
 ########################################
 # Detect user
 ########################################
@@ -55,42 +74,59 @@ echo "  [INFO] Directorio home: $USER_HOME"
 echo "                                                  "
 echo "4. Instalando el helper del lanzador..."
 
-install -m 755 linux/cartridge-launcher-helper.sh /usr/local/bin/pc-cartridge-system-helper
+install -d -m 755 -o "$USERNAME" -g "$USERNAME" "$USER_HOME/.local/bin"
+install -m 755 -o "$USERNAME" -g "$USERNAME" "$ORIGEN/cartridge-launcher-helper.sh" "$USER_HOME/.local/bin/cartridge-launcher-helper"
 
 
 ########################################
-# Install systemd template
+# Install scan script
 ########################################
 echo "                                                  "
-echo "5. Instalando el servicio systemd..."
+echo "5. Instalando el script de escaneo de cartuchos..."
+
+install -m 755 -o "$USERNAME" -g "$USERNAME" "$ORIGEN/game-cartridge-scan.sh" "$USER_HOME/.local/bin/game-cartridge-scan"
+
+
+########################################
+# Install systemd service and timer
+########################################
+echo "                                                  "
+echo "6. Instalando el servicio y el timer systemd..."
 
 sed "s/__USERNAME__/$USERNAME/g" \
-    "linux/game-cartridge@.service" \
-    > /etc/systemd/system/game-cartridge@.service
+    "$ORIGEN/game-cartridge-scan.service" \
+    > /etc/systemd/system/game-cartridge-scan.service
 
+install -m 644 "$ORIGEN/game-cartridge-scan.timer" /etc/systemd/system/game-cartridge-scan.timer
+
+# Limpieza de unidades y regla udev de versiones antiguas basadas en eventos.
+rm -f /etc/systemd/system/game-cartridge.service
+rm -f /etc/systemd/system/game-cartridge@.service
+rm -f /etc/udev/rules.d/99-game-cartridge.rules
 
 ########################################
-# Install udev rule
+# Install cartridge creation script
 ########################################
 echo "                                                  "
-echo "6. Instalando la regla udev..."
+echo "7. Instalando script para creación de cartucho..."
 
-install -m 644 linux/99-game-cartridge.rules /etc/udev/rules.d/99-game-cartridge.rules
+install -m 755 -o "$USERNAME" -g "$USERNAME" "$ORIGEN/create-cartridge" "$USER_HOME/.local/bin/create-cartridge"
+
 
 
 ########################################
 # Reload services
 ########################################
 echo "                                                  "
-echo "7. Recargando servicios..."
+echo "8. Recargando servicios y activando el timer..."
 systemctl daemon-reload
 udevadm control --reload-rules
-udevadm trigger
+systemctl enable --now game-cartridge-scan.timer
 ########################################
 # Done
 ########################################
 echo "                                                  "
-echo "8. Restaurando sistema de archivos de sólo lectura de SteamOS..."
+echo "9. Restaurando sistema de archivos de sólo lectura de SteamOS..."
 sudo steamos-readonly enable
 echo "                                              "
 echo "=============================================="

@@ -1,0 +1,17 @@
+[Unit]
+Description=PC Cartridge System (escaneo periódico de particiones)
+
+[Service]
+Type=oneshot
+User=__USERNAME__
+RuntimeDirectory=game-cartridge-scan
+# Conserva el directorio entre ejecuciones para que las marcas de
+# "cartucho ya lanzado" sobrevivan a cada disparo del timer (cada 3s).
+RuntimeDirectoryPreserve=yes
+# El helper/launch.sh se lanzan en segundo plano y deben sobrevivir a la
+# finalización del script principal, así que solo se mata al proceso
+# principal (no a todo el cgroup) cuando el servicio termina.
+KillMode=process
+# -n: no espera el lock; -E 0: si el lock ya está tomado, sale con código 0 (no marca error)
+ExecStart=/usr/bin/flock -n -E 0 /run/game-cartridge-scan/scan.lock /home/__USERNAME__/.local/bin/game-cartridge-scan
+Restart=no
